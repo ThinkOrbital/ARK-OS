@@ -653,9 +653,12 @@ class ConnectionManager:
         if 'gsm' in out.split('\n'):
             return OpResult(success=False, error='An LTE connection already exists'), 409
 
+        # Metered so NetworkManager-aware services (unattended-upgrades,
+        # PackageKit, ...) hold off on bulk downloads over cellular.
         args = [
             "nmcli", "connection", "add", "type", "gsm",
             "con-name", name, "gsm.apn", apn, "autoconnect", autoconnect,
+            "connection.metered", "yes",
         ]
         ok, _out, err = CommandExecutor.run_argv(args)
         if not ok:
@@ -727,9 +730,33 @@ class ConnectionManager:
         return ConnectionManager._apply_changes(name)
 
     @staticmethod
+    def ensure_lte_metered() -> None:
+        """Mark any existing gsm profile as metered (migration for profiles
+        created before metered was the default). Only the stored profile is
+        changed; an active link picks it up on its next activation, so a
+        service restart never drops the LTE connection."""
+        out = CommandExecutor.run_argv_output(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
+        for line in (out or '').split('\n'):
+            name, sep, conn_type = line.rpartition(':')
+            if not sep or conn_type != 'gsm':
+                continue
+            # nmcli -t escapes ':' in names as '\:'.
+            name = name.replace('\\:', ':')
+            metered = CommandExecutor.run_argv_output(["nmcli", "-g", "connection.metered", "connection", "show", "id", name])
+            if (metered or '').strip() == 'yes':
+                continue
+            ok, _out, err = CommandExecutor.run_argv(["nmcli", "connection", "modify", "id", name, "connection.metered", "yes"])
+            if ok:
+                logger.info(f"Marked LTE connection '{name}' as metered")
+            else:
+                logger.warning(f"Failed to mark LTE connection '{name}' as metered: {_clean_nmcli_error(err)}")
+
+    @staticmethod
     def _update_lte_connection(name: str, req: ConnectionRequest) -> tuple[OpResult, int]:
         """Update an LTE connection with new settings"""
-        args = ["nmcli", "connection", "modify", "id", name]
+        # Always re-assert metered so profiles created before it was the
+        # default pick it up on their next edit.
+        args = ["nmcli", "connection", "modify", "id", name, "connection.metered", "yes"]
         if req.apn:
             args += ["gsm.apn", req.apn]
         if req.autoconnect:
@@ -1473,5 +1500,6 @@ if __name__ == '__main__':
     port = int(os.environ.get("PORT", 3001))
 
     logger.info(f"Starting Connection Manager on {host}:{port}")
+    ConnectionManager.ensure_lte_metered()
     # access_log off: the UI polls /wifi/scan while the WiFi tab is open.
     uvicorn.run(app, host=host, port=port, access_log=False)
